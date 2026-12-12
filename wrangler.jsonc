@@ -1,0 +1,12 @@
+{
+  "name": "my-web-side-sql",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "my_website",
+      "database_id": "c3aaeb1a-ab4a-40d9-ae5f-6ab8dba85822"
+    }
+  ]
+}
