@@ -1,0 +1,416 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const view = url.searchParams.get('view') || 'front';
+    const filterCat = Number(url.searchParams.get('cat') || 0);
+
+    // 簡易 Cookie 登入狀態讀取
+    const cookieHeader = request.headers.get('Cookie') || '';
+    const userMatch = cookieHeader.match(/session_user=([^;]+)/);
+    let currentUser = null;
+    if (userMatch) {
+      try {
+        currentUser = JSON.parse(decodeURIComponent(userMatch[1]));
+      } catch (e) {}
+    }
+
+    const escapeHtml = (str) => {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    };
+
+    // ==========================================
+    // 1. 處理所有表單 POST 動作
+    // ==========================================
+    if (request.method === 'POST') {
+      const formData = await request.formData();
+      const action = formData.get('action');
+
+      try {
+        // 會員登入
+        if (action === 'login') {
+          const username = (formData.get('username') || '').trim();
+          const password = (formData.get('password') || '').trim();
+          const user = await env.DB.prepare(
+            'SELECT id, username, role FROM users WHERE username = ? AND password = ?'
+          ).bind(username, password).first();
+
+          if (user) {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                'Location': `${url.origin}/?view=front`,
+                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(user))}; Path=/; Max-Age=86400`
+              }
+            });
+          } else {
+            return new Response('<script>alert("帳號或密碼錯誤！");history.back();</script>', {
+              headers: { 'Content-Type': 'text/html; charset=utf-8' }
+            });
+          }
+        }
+
+        // 快速註冊
+        if (action === 'register') {
+          const username = (formData.get('username') || '').trim();
+          const password = (formData.get('password') || '').trim();
+          const email = (formData.get('email') || '').trim();
+          if (username && password) {
+            const res = await env.DB.prepare(
+              'INSERT INTO users (username, password, role, email) VALUES (?, ?, ?, ?)'
+            ).bind(username, password, 'user', email || null).run();
+            const newUser = { id: res.meta.last_row_id, username, role: 'user' };
+            return new Response(null, {
+              status: 302,
+              headers: {
+                'Location': `${url.origin}/?view=front`,
+                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(newUser))}; Path=/; Max-Age=86400`
+              }
+            });
+          }
+        }
+
+        // 登出
+        if (action === 'logout') {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              'Location': `${url.origin}/?view=front`,
+              'Set-Cookie': 'session_user=; Path=/; Max-Age=0'
+            }
+          });
+        }
+
+        // 新增學生資料 (student)
+        if (action === 'add_student') {
+          const studentId = (formData.get('student_id') || '').trim();
+          const name = (formData.get('name') || '').trim();
+          const gender = (formData.get('gender') || '男').trim();
+          const email = (formData.get('email') || '').trim();
+          if (studentId && name) {
+            await env.DB.prepare(
+              'INSERT INTO student (student_id, name, gender, email) VALUES (?, ?, ?, ?)'
+            ).bind(studentId, name, gender, email || null).run();
+          }
+          return Response.redirect(`${url.origin}/?view=student`, 302);
+        }
+
+        // 刪除學生資料
+        if (action === 'delete_student') {
+          const id = Number(formData.get('id') || 0);
+          if (id > 0) {
+            await env.DB.prepare('DELETE FROM student WHERE id = ?').bind(id).run();
+          }
+          return Response.redirect(`${url.origin}/?view=student`, 302);
+        }
+
+        // 發表新留言
+        if (action === 'add_message' && currentUser) {
+          const catId = Number(formData.get('category_id') || 1);
+          const content = (formData.get('content') || '').trim();
+          if (content) {
+            await env.DB.prepare(
+              'INSERT INTO messages (user_id, category_id, content) VALUES (?, ?, ?)'
+            ).bind(currentUser.id, catId, content).run();
+          }
+          return Response.redirect(`${url.origin}/?view=front`, 302);
+        }
+
+        // 按讚
+        if (action === 'like_message' && currentUser) {
+          const msgId = Number(formData.get('message_id') || 0);
+          if (msgId > 0) {
+            await env.DB.prepare('UPDATE messages SET likes = likes + 1 WHERE id = ?').bind(msgId).run();
+          }
+          return Response.redirect(`${url.origin}/?view=front`, 302);
+        }
+
+        // 後台新增分類
+        if (action === 'add_category') {
+          const catName = (formData.get('category_name') || '').trim();
+          if (catName) {
+            await env.DB.prepare('INSERT INTO categories (category_name) VALUES (?)').bind(catName).run();
+          }
+          return Response.redirect(`${url.origin}/?view=admin`, 302);
+        }
+
+        // 後台刪除留言
+        if (action === 'delete_message') {
+          const id = Number(formData.get('id') || 0);
+          if (id > 0) {
+            await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+          }
+          return Response.redirect(`${url.origin}/?view=admin`, 302);
+        }
+
+      } catch (err) {
+        return new Response(`
+          <div style="font-family:sans-serif;max-width:480px;margin:40px auto;padding:20px;background:#fee2e2;color:#991b1b;border-radius:8px;">
+            <h3>⚠️ 操作失敗</h3>
+            <p>${escapeHtml(err.message)}</p>
+            <a href="/?view=${escapeHtml(view)}">返回上一頁</a>
+          </div>`, { status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      }
+    }
+
+    // ==========================================
+    // 2. 從雲端 D1 撈取所有資料表
+    // ==========================================
+    const { results: students } = await env.DB.prepare('SELECT * FROM student ORDER BY id DESC').all();
+    const { results: categories } = await env.DB.prepare('SELECT * FROM categories ORDER BY id ASC').all();
+    const { results: allUsers } = await env.DB.prepare('SELECT * FROM users ORDER BY id ASC').all();
+
+    let msgSql = `
+      SELECT m.*, u.username, c.category_name 
+      FROM messages m 
+      LEFT JOIN users u ON m.user_id = u.id 
+      LEFT JOIN categories c ON m.category_id = c.id
+    `;
+    let msgStmt;
+    if (filterCat > 0) {
+      msgSql += ' WHERE m.category_id = ? ORDER BY m.id DESC';
+      msgStmt = env.DB.prepare(msgSql).bind(filterCat);
+    } else {
+      msgSql += ' ORDER BY m.id DESC';
+      msgStmt = env.DB.prepare(msgSql);
+    }
+    const { results: messages } = await msgStmt.all();
+
+    // ==========================================
+    // 3. 輸出完整整合畫面 (前台留言板 + 學生資料登錄 + 管理後台)
+    // ==========================================
+    const html = `<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>my_website 雲端留言板與學生系統</title>
+  <style>
+    * { box-sizing: border-box; font-family: "Microsoft JhengHei", system-ui, sans-serif; }
+    body { margin: 0; background: #f3f6fb; color: #1e293b; }
+    .navbar { background: #1e293b; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .navbar h1 { margin: 0; font-size: 18px; }
+    .nav-links { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .btn { padding: 7px 14px; border-radius: 6px; border: none; cursor: pointer; font-size: 14px; text-decoration: none; font-weight: 600; display: inline-block; }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-warning { background: #f59e0b; color: #fff; }
+    .btn-outline { background: transparent; border: 1px solid #64748b; color: #e2e8f0; }
+    .btn-danger { background: #dc2626; color: #fff; padding: 4px 10px; font-size: 13px; }
+    .container { max-width: 1080px; margin: 24px auto; padding: 0 16px; }
+    .grid { display: grid; grid-template-columns: 300px 1fr; gap: 20px; }
+    @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #fff; border-radius: 10px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); margin-bottom: 18px; }
+    .card h3 { margin-top: 0; font-size: 16px; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+    input, select, textarea { width: 100%; padding: 9px 11px; margin-bottom: 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; }
+    .cat-item { display: block; padding: 8px 12px; border-radius: 6px; text-decoration: none; color: #334155; margin-bottom: 4px; font-weight: 500; }
+    .cat-item.active { background: #eff6ff; color: #2563eb; font-weight: 700; }
+    .tag { background: #e0e7ff; color: #3730a3; padding: 2px 8px; border-radius: 99px; font-size: 12px; margin-left: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; }
+    th { background: #f8fafc; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .stat-card { background: #fff; padding: 16px; border-radius: 10px; box-shadow: 0 2px 6px rgba(0,0,0,0.05); }
+    .stat-card .num { font-size: 26px; font-weight: 700; color: #2563eb; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="navbar">
+    <h1>💬 my_website 雲端留言板與學生系統（D1 雲端資料庫）</h1>
+    <div class="nav-links">
+      <a class="btn ${view === 'front' ? 'btn-primary' : 'btn-outline'}" href="?view=front">🌐 前台首頁</a>
+      <a class="btn ${view === 'student' ? 'btn-primary' : 'btn-outline'}" href="?view=student">🎓 學生資料登錄</a>
+      <a class="btn ${view === 'admin' ? 'btn-warning' : 'btn-outline'}" href="?view=admin">⚙️ 管理後台</a>
+      ${currentUser ? `
+        <span style="font-size:13px;color:#cbd5e1;margin-left:6px;">👤 ${escapeHtml(currentUser.username)}</span>
+        <form method="POST" style="margin:0;display:inline;">
+          <input type="hidden" name="action" value="logout">
+          <button class="btn btn-outline" type="submit" style="padding:5px 10px;font-size:13px;">登出</button>
+        </form>
+      ` : ''}
+    </div>
+  </div>
+
+  <div class="container">
+    ${view === 'student' ? `
+      <!-- ================= 學生資料登錄分頁 ================= -->
+      <div class="grid">
+        <div class="card">
+          <h3>🎓 新增學生資料 (student)</h3>
+          <form method="POST">
+            <input type="hidden" name="action" value="add_student">
+            <label>學號（必填、不可重複）</label>
+            <input type="text" name="student_id" placeholder="例如：S113001" required>
+            <label>學生姓名（必填）</label>
+            <input type="text" name="name" placeholder="例如：王小明" required>
+            <label>性別</label>
+            <select name="gender">
+              <option value="男">男</option>
+              <option value="女">女</option>
+              <option value="其他">其他</option>
+            </select>
+            <label>電子信箱（選填）</label>
+            <input type="email" name="email" placeholder="例如：student@example.com">
+            <button class="btn btn-primary" style="width:100%;" type="submit">寫入雲端 D1 資料庫</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>📋 雲端 student 資料表即時列表（共 ${students.length} 筆）</h3>
+          <table>
+            <tr><th>ID</th><th>學號</th><th>姓名</th><th>性別</th><th>Email</th><th>操作</th></tr>
+            ${students.length === 0 ? '<tr><td colspan="6" style="text-align:center;color:#64748b;">目前尚無學生資料，請從左側表單輸入</td></tr>' :
+              students.map(s => `
+                <tr>
+                  <td>${s.id}</td>
+                  <td><strong>${escapeHtml(s.student_id)}</strong></td>
+                  <td>${escapeHtml(s.name)}</td>
+                  <td>${escapeHtml(s.gender)}</td>
+                  <td>${escapeHtml(s.email || '-')}</td>
+                  <td>
+                    <form method="POST" style="margin:0;" onsubmit="return confirm('確定刪除此筆學生資料？');">
+                      <input type="hidden" name="action" value="delete_student">
+                      <input type="hidden" name="id" value="${s.id}">
+                      <button class="btn btn-danger" type="submit">刪除</button>
+                    </form>
+                  </td>
+                </tr>
+              `).join('')
+            }
+          </table>
+        </div>
+      </div>
+
+    ` : view === 'admin' ? `
+      <!-- ================= 管理後台分頁 ================= -->
+      <div class="stats-grid">
+        <div class="stat-card"><div>users 會員表</div><div class="num">${allUsers.length}</div></div>
+        <div class="stat-card"><div>categories 分類表</div><div class="num">${categories.length}</div></div>
+        <div class="stat-card"><div>messages 留言表</div><div class="num">${messages.length}</div></div>
+        <div class="stat-card"><div>student 學生表</div><div class="num">${students.length}</div></div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h3>➕ 新增文章分類</h3>
+          <form method="POST">
+            <input type="hidden" name="action" value="add_category">
+            <input type="text" name="category_name" placeholder="輸入新分類名稱..." required>
+            <button class="btn btn-primary" style="width:100%;" type="submit">新增分類</button>
+          </form>
+        </div>
+        <div class="card">
+          <h3>🗂️ 留言管理列表</h3>
+          <table>
+            <tr><th>ID</th><th>作者</th><th>分類</th><th>內容</th><th>操作</th></tr>
+            ${messages.map(m => `
+              <tr>
+                <td>${m.id}</td>
+                <td>${escapeHtml(m.username || 'admin')}</td>
+                <td>${escapeHtml(m.category_name || '-')}</td>
+                <td>${escapeHtml(m.content)}</td>
+                <td>
+                  <form method="POST" style="margin:0;">
+                    <input type="hidden" name="action" value="delete_message">
+                    <input type="hidden" name="id" value="${m.id}">
+                    <button class="btn btn-danger" type="submit">刪除</button>
+                  </form>
+                </td>
+              </tr>
+            `).join('')}
+          </table>
+        </div>
+      </div>
+
+    ` : `
+      <!-- ================= 前台留言板首頁 ================= -->
+      <div class="grid">
+        <div>
+          ${!currentUser ? `
+            <div class="card">
+              <h3>🔑 會員登入</h3>
+              <form method="POST">
+                <input type="hidden" name="action" value="login">
+                <input type="text" name="username" placeholder="帳號（測試：admin 或 小華）" required>
+                <input type="password" name="password" placeholder="密碼（admin123 或 user123）" required>
+                <button class="btn btn-primary" style="width:100%;" type="submit">登入</button>
+              </form>
+            </div>
+            <div class="card">
+              <h3>✨ 快速註冊</h3>
+              <form method="POST">
+                <input type="hidden" name="action" value="register">
+                <input type="text" name="username" placeholder="新帳號名稱" required>
+                <input type="password" name="password" placeholder="設定密碼" required>
+                <input type="email" name="email" placeholder="Email（選填）">
+                <button class="btn btn-warning" style="width:100%;" type="submit">註冊會員</button>
+              </form>
+            </div>
+          ` : `
+            <div class="card">
+              <h3>👋 歡迎回來，${escapeHtml(currentUser.username)}</h3>
+              <p style="font-size:13px;color:#64748b;">您已登入系統，現在可以直接在右側發表新留言或按讚，也可以切換至上方「🎓 學生資料登錄」管理學生資料。</p>
+            </div>
+          `}
+
+          <div class="card">
+            <h3>📌 文章分類篩選</h3>
+            <a class="cat-item ${filterCat === 0 ? 'active' : ''}" href="?view=front">全部留言</a>
+            ${categories.map(c => `
+              <a class="cat-item ${filterCat === c.id ? 'active' : ''}" href="?view=front&cat=${c.id}">${escapeHtml(c.category_name)}</a>
+            `).join('')}
+          </div>
+        </div>
+
+        <div>
+          ${currentUser ? `
+            <div class="card">
+              <h3>✍️ 發表新留言</h3>
+              <form method="POST">
+                <input type="hidden" name="action" value="add_message">
+                <select name="category_id">
+                  ${categories.map(c => `<option value="${c.id}">${escapeHtml(c.category_name)}</option>`).join('')}
+                </select>
+                <textarea name="content" rows="3" placeholder="輸入您想發表的內容..." required></textarea>
+                <button class="btn btn-primary" type="submit">送出留言至雲端</button>
+              </form>
+            </div>
+          ` : ''}
+
+          ${messages.length === 0 ? '<div class="card" style="text-align:center;color:#64748b;">目前尚無留言</div>' :
+            messages.map(m => `
+              <div class="card">
+                <div style="font-size:13px;color:#64748b;margin-bottom:8px;">
+                  <strong>👤 ${escapeHtml(m.username || 'admin')}</strong>
+                  <span class="tag">${escapeHtml(m.category_name || '一般討論')}</span>
+                  <span style="float:right;">${escapeHtml(m.created_at)}</span>
+                </div>
+                <div style="font-size:15px;margin-bottom:10px;">${escapeHtml(m.content)}</div>
+                <div>
+                  ${currentUser ? `
+                    <form method="POST" style="display:inline;">
+                      <input type="hidden" name="action" value="like_message">
+                      <input type="hidden" name="message_id" value="${m.id}">
+                      <button type="submit" style="background:none;border:none;color:#2563eb;cursor:pointer;padding:0;font-size:13px;font-weight:600;">👍 ${m.likes || 0} 個讚</button>
+                    </form>
+                  ` : `<span style="font-size:13px;color:#64748b;">👍 ${m.likes || 0} 個讚（登入後可按讚與發文）</span>`}
+                </div>
+              </div>
+            `).join('')
+          }
+        </div>
+      </div>
+    `}
+  </div>
+</body>
+</html>`;
+
+    return new Response(html, {
+      headers: { 'Content-Type': 'text/html; charset=utf-8' }
+    });
+  }
+};
