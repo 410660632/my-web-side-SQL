@@ -4,7 +4,33 @@ export default {
     const view = url.searchParams.get('view') || 'front';
     const filterCat = Number(url.searchParams.get('cat') || 0);
 
-    // 簡易 Cookie 登入狀態讀取
+    // ==========================================
+    // 0. Shell Password 核心設定與雜湊工具函式
+    // ==========================================
+    const PASSWORD_SALT = 'my_website_salt_2027'; // 密碼加鹽字串
+    // 管理後台獨立存取密碼（可透過 Cloudflare Secrets 的 ADMIN_SHELL_PASS 覆蓋）
+    const ADMIN_SHELL_PASS = env.ADMIN_SHELL_PASS || 'shell1234';
+
+    // 使用 Web Crypto API 進行 SHA-256 密碼雜湊
+    const hashPassword = async (plainText) => {
+      const encoder = new TextEncoder();
+      const data = encoder.encode(`${PASSWORD_SALT}:${plainText}`);
+      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      return 'sha256$' + hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+    };
+
+    // 驗證密碼（同時支援雜湊密碼與舊資料表中的明文密碼）
+    const verifyPassword = async (inputPassword, storedPassword) => {
+      if (!storedPassword) return false;
+      if (storedPassword.startsWith('sha256$')) {
+        const hashedInput = await hashPassword(inputPassword);
+        return hashedInput === storedPassword;
+      }
+      return inputPassword === storedPassword;
+    };
+
+    // Cookie 讀取：登入會員狀態 & 後台 Shell Password 解鎖狀態
     const cookieHeader = request.headers.get('Cookie') || '';
     const userMatch = cookieHeader.match(/session_user=([^;]+)/);
     let currentUser = null;
@@ -13,6 +39,7 @@ export default {
         currentUser = JSON.parse(decodeURIComponent(userMatch[1]));
       } catch (e) {}
     }
+    const adminUnlocked = cookieHeader.includes('admin_shell_unlocked=1');
 
     const escapeHtml = (str) => {
       if (str === null || str === undefined) return '';
@@ -31,20 +58,50 @@ export default {
       const action = formData.get('action');
 
       try {
-        // 會員登入
+        // 驗證管理後台 Shell Password
+        if (action === 'unlock_admin') {
+          const shellPass = (formData.get('shell_password') || '').trim();
+          if (shellPass === ADMIN_SHELL_PASS) {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                'Location': `${url.origin}/?view=admin`,
+                'Set-Cookie': 'admin_shell_unlocked=1; Path=/; HttpOnly; Max-Age=3600'
+              }
+            });
+          } else {
+            return new Response('<script>alert("Shell Password 錯誤，無法進入管理後台！");history.back();</script>', {
+              headers: { 'Content-Type': 'text/html; charset=utf-8' }
+            });
+          }
+        }
+
+        // 鎖定管理後台
+        if (action === 'lock_admin') {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              'Location': `${url.origin}/?view=front`,
+              'Set-Cookie': 'admin_shell_unlocked=; Path=/; Max-Age=0'
+            }
+          });
+        }
+
+        // 會員登入（使用 SHA-256 verifyPassword 驗證）
         if (action === 'login') {
           const username = (formData.get('username') || '').trim();
           const password = (formData.get('password') || '').trim();
           const user = await env.DB.prepare(
-            'SELECT id, username, role FROM users WHERE username = ? AND password = ?'
-          ).bind(username, password).first();
+            'SELECT id, username, role, password FROM users WHERE username = ?'
+          ).bind(username).first();
 
-          if (user) {
+          if (user && await verifyPassword(password, user.password)) {
+            const safeUser = { id: user.id, username: user.username, role: user.role };
             return new Response(null, {
               status: 302,
               headers: {
                 'Location': `${url.origin}/?view=front`,
-                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(user))}; Path=/; Max-Age=86400`
+                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(safeUser))}; Path=/; HttpOnly; Max-Age=86400`
               }
             });
           } else {
@@ -54,34 +111,36 @@ export default {
           }
         }
 
-        // 快速註冊
+        // 快速註冊（將密碼雜湊加密後存入 D1）
         if (action === 'register') {
           const username = (formData.get('username') || '').trim();
           const password = (formData.get('password') || '').trim();
           const email = (formData.get('email') || '').trim();
           if (username && password) {
+            const hashedPassword = await hashPassword(password);
             const res = await env.DB.prepare(
               'INSERT INTO users (username, password, role, email) VALUES (?, ?, ?, ?)'
-            ).bind(username, password, 'user', email || null).run();
+            ).bind(username, hashedPassword, 'user', email || null).run();
             const newUser = { id: res.meta.last_row_id, username, role: 'user' };
             return new Response(null, {
               status: 302,
               headers: {
                 'Location': `${url.origin}/?view=front`,
-                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(newUser))}; Path=/; Max-Age=86400`
+                'Set-Cookie': `session_user=${encodeURIComponent(JSON.stringify(newUser))}; Path=/; HttpOnly; Max-Age=86400`
               }
             });
           }
         }
 
-        // 登出
+        // 登出（同時清除後台解鎖狀態）
         if (action === 'logout') {
           return new Response(null, {
             status: 302,
-            headers: {
-              'Location': `${url.origin}/?view=front`,
-              'Set-Cookie': 'session_user=; Path=/; Max-Age=0'
-            }
+            headers: [
+              ['Location', `${url.origin}/?view=front`],
+              ['Set-Cookie', 'session_user=; Path=/; Max-Age=0'],
+              ['Set-Cookie', 'admin_shell_unlocked=; Path=/; Max-Age=0']
+            ]
           });
         }
 
@@ -129,8 +188,8 @@ export default {
           return Response.redirect(`${url.origin}/?view=front`, 302);
         }
 
-        // 後台新增分類
-        if (action === 'add_category') {
+        // 後台新增分類（需先通過 Shell Password）
+        if (action === 'add_category' && adminUnlocked) {
           const catName = (formData.get('category_name') || '').trim();
           if (catName) {
             await env.DB.prepare('INSERT INTO categories (category_name) VALUES (?)').bind(catName).run();
@@ -138,8 +197,8 @@ export default {
           return Response.redirect(`${url.origin}/?view=admin`, 302);
         }
 
-        // 後台刪除留言
-        if (action === 'delete_message') {
+        // 後台刪除留言（需先通過 Shell Password）
+        if (action === 'delete_message' && adminUnlocked) {
           const id = Number(formData.get('id') || 0);
           if (id > 0) {
             await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
@@ -162,7 +221,7 @@ export default {
     // ==========================================
     const { results: students } = await env.DB.prepare('SELECT * FROM student ORDER BY id DESC').all();
     const { results: categories } = await env.DB.prepare('SELECT * FROM categories ORDER BY id ASC').all();
-    const { results: allUsers } = await env.DB.prepare('SELECT * FROM users ORDER BY id ASC').all();
+    const { results: allUsers } = await env.DB.prepare('SELECT id, username, role, email FROM users ORDER BY id ASC').all();
 
     let msgSql = `
       SELECT m.*, u.username, c.category_name 
@@ -181,7 +240,7 @@ export default {
     const { results: messages } = await msgStmt.all();
 
     // ==========================================
-    // 3. 輸出完整整合畫面 (前台留言板 + 學生資料登錄 + 管理後台)
+    // 3. 輸出完整整合畫面
     // ==========================================
     const html = `<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -207,6 +266,9 @@ export default {
     .card h3 { margin-top: 0; font-size: 16px; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px; }
     label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
     input, select, textarea { width: 100%; padding: 9px 11px; margin-bottom: 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 40px; }
+    .pw-toggle { position: absolute; right: 8px; top: 7px; background: none; border: none; cursor: pointer; font-size: 16px; color: #64748b; }
     .cat-item { display: block; padding: 8px 12px; border-radius: 6px; text-decoration: none; color: #334155; margin-bottom: 4px; font-weight: 500; }
     .cat-item.active { background: #eff6ff; color: #2563eb; font-weight: 700; }
     .tag { background: #e0e7ff; color: #3730a3; padding: 2px 8px; border-radius: 99px; font-size: 12px; margin-left: 6px; }
@@ -220,11 +282,11 @@ export default {
 </head>
 <body>
   <div class="navbar">
-    <h1>💬 my_website 雲端留言板與學生系統（D1 雲端資料庫）</h1>
+    <h1>💬 my_website 雲端留言板與學生系統（D1 + Shell Password）</h1>
     <div class="nav-links">
       <a class="btn ${view === 'front' ? 'btn-primary' : 'btn-outline'}" href="?view=front">🌐 前台首頁</a>
       <a class="btn ${view === 'student' ? 'btn-primary' : 'btn-outline'}" href="?view=student">🎓 學生資料登錄</a>
-      <a class="btn ${view === 'admin' ? 'btn-warning' : 'btn-outline'}" href="?view=admin">⚙️ 管理後台</a>
+      <a class="btn ${view === 'admin' ? 'btn-warning' : 'btn-outline'}" href="?view=admin">🔐 管理後台</a>
       ${currentUser ? `
         <span style="font-size:13px;color:#cbd5e1;margin-left:6px;">👤 ${escapeHtml(currentUser.username)}</span>
         <form method="POST" style="margin:0;display:inline;">
@@ -237,7 +299,6 @@ export default {
 
   <div class="container">
     ${view === 'student' ? `
-      <!-- ================= 學生資料登錄分頁 ================= -->
       <div class="grid">
         <div class="card">
           <h3>🎓 新增學生資料 (student)</h3>
@@ -286,48 +347,67 @@ export default {
       </div>
 
     ` : view === 'admin' ? `
-      <!-- ================= 管理後台分頁 ================= -->
-      <div class="stats-grid">
-        <div class="stat-card"><div>users 會員表</div><div class="num">${allUsers.length}</div></div>
-        <div class="stat-card"><div>categories 分類表</div><div class="num">${categories.length}</div></div>
-        <div class="stat-card"><div>messages 留言表</div><div class="num">${messages.length}</div></div>
-        <div class="stat-card"><div>student 學生表</div><div class="num">${students.length}</div></div>
-      </div>
-
-      <div class="grid">
-        <div class="card">
-          <h3>➕ 新增文章分類</h3>
+      ${!adminUnlocked ? `
+        <div class="card" style="max-width:420px;margin:40px auto;">
+          <h3>🔐 管理後台 Shell Password 驗證</h3>
+          <p style="font-size:13px;color:#64748b;margin-bottom:14px;">進入管理後台前，請輸入獨立的 Shell Password（預設測試密碼：<code>shell1234</code>）。</p>
           <form method="POST">
-            <input type="hidden" name="action" value="add_category">
-            <input type="text" name="category_name" placeholder="輸入新分類名稱..." required>
-            <button class="btn btn-primary" style="width:100%;" type="submit">新增分類</button>
+            <input type="hidden" name="action" value="unlock_admin">
+            <div class="pw-wrap">
+              <input id="shell_pw" type="password" name="shell_password" placeholder="請輸入 Shell Password" required>
+              <button type="button" class="pw-toggle" onclick="togglePw('shell_pw')">👁️</button>
+            </div>
+            <button class="btn btn-warning" style="width:100%;" type="submit">解鎖管理後台</button>
           </form>
         </div>
-        <div class="card">
-          <h3>🗂️ 留言管理列表</h3>
-          <table>
-            <tr><th>ID</th><th>作者</th><th>分類</th><th>內容</th><th>操作</th></tr>
-            ${messages.map(m => `
-              <tr>
-                <td>${m.id}</td>
-                <td>${escapeHtml(m.username || 'admin')}</td>
-                <td>${escapeHtml(m.category_name || '-')}</td>
-                <td>${escapeHtml(m.content)}</td>
-                <td>
-                  <form method="POST" style="margin:0;">
-                    <input type="hidden" name="action" value="delete_message">
-                    <input type="hidden" name="id" value="${m.id}">
-                    <button class="btn btn-danger" type="submit">刪除</button>
-                  </form>
-                </td>
-              </tr>
-            `).join('')}
-          </table>
+      ` : `
+        <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+          <form method="POST" style="margin:0;">
+            <input type="hidden" name="action" value="lock_admin">
+            <button class="btn btn-danger" type="submit">🔒 鎖定後台</button>
+          </form>
         </div>
-      </div>
+        <div class="stats-grid">
+          <div class="stat-card"><div>users 會員表</div><div class="num">${allUsers.length}</div></div>
+          <div class="stat-card"><div>categories 分類表</div><div class="num">${categories.length}</div></div>
+          <div class="stat-card"><div>messages 留言表</div><div class="num">${messages.length}</div></div>
+          <div class="stat-card"><div>student 學生表</div><div class="num">${students.length}</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="card">
+            <h3>➕ 新增文章分類</h3>
+            <form method="POST">
+              <input type="hidden" name="action" value="add_category">
+              <input type="text" name="category_name" placeholder="輸入新分類名稱..." required>
+              <button class="btn btn-primary" style="width:100%;" type="submit">新增分類</button>
+            </form>
+          </div>
+          <div class="card">
+            <h3>🗂️ 留言管理列表</h3>
+            <table>
+              <tr><th>ID</th><th>作者</th><th>分類</th><th>內容</th><th>操作</th></tr>
+              ${messages.map(m => `
+                <tr>
+                  <td>${m.id}</td>
+                  <td>${escapeHtml(m.username || 'admin')}</td>
+                  <td>${escapeHtml(m.category_name || '-')}</td>
+                  <td>${escapeHtml(m.content)}</td>
+                  <td>
+                    <form method="POST" style="margin:0;">
+                      <input type="hidden" name="action" value="delete_message">
+                      <input type="hidden" name="id" value="${m.id}">
+                      <button class="btn btn-danger" type="submit">刪除</button>
+                    </form>
+                  </td>
+                </tr>
+              `).join('')}
+            </table>
+          </div>
+        </div>
+      `}
 
     ` : `
-      <!-- ================= 前台留言板首頁 ================= -->
       <div class="grid">
         <div>
           ${!currentUser ? `
@@ -336,16 +416,22 @@ export default {
               <form method="POST">
                 <input type="hidden" name="action" value="login">
                 <input type="text" name="username" placeholder="帳號（測試：admin 或 小華）" required>
-                <input type="password" name="password" placeholder="密碼（admin123 或 user123）" required>
+                <div class="pw-wrap">
+                  <input id="login_pw" type="password" name="password" placeholder="密碼（admin123 或 user123）" required>
+                  <button type="button" class="pw-toggle" onclick="togglePw('login_pw')">👁️</button>
+                </div>
                 <button class="btn btn-primary" style="width:100%;" type="submit">登入</button>
               </form>
             </div>
             <div class="card">
-              <h3>✨ 快速註冊</h3>
+              <h3>✨ 快速註冊（SHA-256 加密儲存）</h3>
               <form method="POST">
                 <input type="hidden" name="action" value="register">
                 <input type="text" name="username" placeholder="新帳號名稱" required>
-                <input type="password" name="password" placeholder="設定密碼" required>
+                <div class="pw-wrap">
+                  <input id="reg_pw" type="password" name="password" placeholder="設定密碼" required>
+                  <button type="button" class="pw-toggle" onclick="togglePw('reg_pw')">👁️</button>
+                </div>
                 <input type="email" name="email" placeholder="Email（選填）">
                 <button class="btn btn-warning" style="width:100%;" type="submit">註冊會員</button>
               </form>
@@ -406,6 +492,13 @@ export default {
       </div>
     `}
   </div>
+
+  <script>
+    function togglePw(id) {
+      const el = document.getElementById(id);
+      if (el) el.type = el.type === 'password' ? 'text' : 'password';
+    }
+  </script>
 </body>
 </html>`;
 
