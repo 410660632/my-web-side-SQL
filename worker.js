@@ -75,6 +75,28 @@ export default {
             });
           }
         }
+// 新增主機連線資訊 (cPanel / FTP / MySQL / Your URL)
+        if (action === 'add_hosting' && adminUnlocked) {
+          const label = (formData.get('label') || '預設主機').trim();
+          const cpanelUrl = (formData.get('cpanel_url') || '').trim();
+          const ftpServer = (formData.get('ftp_server') || '').trim();
+          const mysqlDatabase = (formData.get('mysql_database') || '').trim();
+          const yourUrl = (formData.get('your_url') || '').trim();
+
+          await env.DB.prepare(
+            'INSERT INTO hosting_info (label, cpanel_url, ftp_server, mysql_database, your_url) VALUES (?, ?, ?, ?, ?)'
+          ).bind(label, cpanelUrl, ftpServer, mysqlDatabase, yourUrl).run();
+          return Response.redirect(`${url.origin}/?view=admin`, 302);
+        }
+
+        // 刪除主機連線資訊
+        if (action === 'delete_hosting' && adminUnlocked) {
+          const id = Number(formData.get('id') || 0);
+          if (id > 0) {
+            await env.DB.prepare('DELETE FROM hosting_info WHERE id = ?').bind(id).run();
+          }
+          return Response.redirect(`${url.origin}/?view=admin`, 302);
+        }
 
         // 鎖定管理後台
         if (action === 'lock_admin') {
@@ -222,6 +244,7 @@ export default {
     const { results: students } = await env.DB.prepare('SELECT * FROM student ORDER BY id DESC').all();
     const { results: categories } = await env.DB.prepare('SELECT * FROM categories ORDER BY id ASC').all();
     const { results: allUsers } = await env.DB.prepare('SELECT id, username, role, email FROM users ORDER BY id ASC').all();
+    const { results: hostings } = await env.DB.prepare('SELECT * FROM hosting_info ORDER BY id DESC').all();
 
     let msgSql = `
       SELECT m.*, u.username, c.category_name 
@@ -402,6 +425,57 @@ export default {
                   </td>
                 </tr>
               `).join('')}
+            </table>
+          </div>
+        </div>
+        <div class="grid" style="margin-top:20px;">
+          <div class="card">
+            <h3>🖥️ 新增主機與資料庫資訊</h3>
+            <form method="POST">
+              <input type="hidden" name="action" value="add_hosting">
+              <label>名稱備註</label>
+              <input type="text" name="label" placeholder="例如：InfinityFree / 課程主機" required>
+              <label>cPanel URL</label>
+              <input type="url" name="cpanel_url" placeholder="https://cpanel.example.com">
+              <label>FTP Server</label>
+              <input type="text" name="ftp_server" placeholder="ftpupload.net">
+              <label>MySQL Database</label>
+              <input type="text" name="mysql_database" placeholder="例如：if0_xxxxxxx_myweb">
+              <label>Your URL</label>
+              <input type="url" name="your_url" placeholder="https://your-site.example.com">
+              <button class="btn btn-primary" style="width:100%;" type="submit">儲存主機資訊至 D1</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>📋 主機連線資訊列表（共 ${hostings.length} 筆）</h3>
+            <table>
+              <tr>
+                <th>名稱</th>
+                <th>cPanel URL</th>
+                <th>FTP Server</th>
+                <th>MySQL Database</th>
+                <th>Your URL</th>
+                <th>操作</th>
+              </tr>
+              ${hostings.length === 0 ? '<tr><td colspan="6" style="text-align:center;color:#64748b;">尚無紀錄，請從左側表單新增</td></tr>' :
+                hostings.map(h => `
+                  <tr>
+                    <td><strong>${escapeHtml(h.label)}</strong></td>
+                    <td>${h.cpanel_url ? `<a href="${escapeHtml(h.cpanel_url)}" target="_blank">開啟</a>` : '-'}</td>
+                    <td><code>${escapeHtml(h.ftp_server || '-')}</code></td>
+                    <td><code>${escapeHtml(h.mysql_database || '-')}</code></td>
+                    <td>${h.your_url ? `<a href="${escapeHtml(h.your_url)}" target="_blank">開啟</a>` : '-'}</td>
+                    <td>
+                      <form method="POST" style="margin:0;">
+                        <input type="hidden" name="action" value="delete_hosting">
+                        <input type="hidden" name="id" value="${h.id}">
+                        <button class="btn btn-danger" type="submit">刪除</button>
+                      </form>
+                    </td>
+                  </tr>
+                `).join('')
+              }
             </table>
           </div>
         </div>
