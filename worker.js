@@ -40,7 +40,12 @@ export default {
       } catch (e) {}
     }
     const adminUnlocked = cookieHeader.includes('admin_shell_unlocked=1');
-
+// 暫存 SQL 查詢器狀態
+    let sqlQueryText = 'SELECT * FROM student ORDER BY id DESC;';
+    let sqlResultRows = null;
+    let sqlResultCols = [];
+    let sqlErrorMsg = '';
+    
     const escapeHtml = (str) => {
       if (str === null || str === undefined) return '';
       return String(str)
@@ -97,7 +102,18 @@ export default {
           }
           return Response.redirect(`${url.origin}/?view=admin`, 302);
         }
-
+// 執行簡易 SQL 查詢（僅限已解鎖後台且僅允許 SELECT 語法）
+        if (action === 'run_sql' && adminUnlocked) {
+          sqlQueryText = (formData.get('sql_query') || '').trim();
+          const upperSql = sqlQueryText.toUpperCase();
+          if (!upperSql.startsWith('SELECT')) {
+            sqlErrorMsg = '基於安全考量，此查詢器僅允許執行 SELECT 開頭的查詢語法。';
+          } else {
+            const res = await env.DB.prepare(sqlQueryText).all();
+            sqlResultRows = res.results || [];
+            sqlResultCols = sqlResultRows.length > 0 ? Object.keys(sqlResultRows[0]) : [];
+          }
+        }
         // 鎖定管理後台
         if (action === 'lock_admin') {
           return new Response(null, {
@@ -479,6 +495,44 @@ export default {
             </table>
           </div>
         </div>
+        <div class="card" style="margin-top:20px;">
+          <h3>🔍 簡易 SQL 查詢器（僅限 SELECT 唯讀查詢）</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button type="button" class="btn btn-outline" style="color:#1e293b;border-color:#cbd5e1;font-size:12px;" onclick="setSql('SELECT * FROM student ORDER BY id DESC;')">查學生</button>
+            <button type="button" class="btn btn-outline" style="color:#1e293b;border-color:#cbd5e1;font-size:12px;" onclick="setSql('SELECT id, username, role, email FROM users;')">查會員</button>
+            <button type="button" class="btn btn-outline" style="color:#1e293b;border-color:#cbd5e1;font-size:12px;" onclick="setSql('SELECT * FROM hosting_info ORDER BY id DESC;')">查主機資訊</button>
+            <button type="button" class="btn btn-outline" style="color:#1e293b;border-color:#cbd5e1;font-size:12px;" onclick="setSql('SELECT m.id, u.username, c.category_name, m.content FROM messages m LEFT JOIN users u ON m.user_id = u.id LEFT JOIN categories c ON m.category_id = c.id ORDER BY m.id DESC;')">JOIN 查留言</button>
+          </div>
+          <form method="POST" action="?view=admin">
+            <input type="hidden" name="action" value="run_sql">
+            <textarea id="sql_query_box" name="sql_query" rows="3" style="font-family:monospace;" placeholder="請輸入 SELECT 查詢語法..." required>${escapeHtml(sqlQueryText)}</textarea>
+            <button class="btn btn-primary" type="submit">▶️ 執行查詢</button>
+          </form>
+
+          ${sqlErrorMsg ? `
+            <div style="margin-top:12px;padding:10px;background:#fee2e2;color:#991b1b;border-radius:6px;font-size:13px;">
+              ⚠️ ${escapeHtml(sqlErrorMsg)}
+            </div>
+          ` : ''}
+
+          ${sqlResultRows !== null ? `
+            <div style="margin-top:14px;overflow-x:auto;">
+              <div style="font-size:13px;color:#475569;margin-bottom:6px;">查詢結果：共 <strong>${sqlResultRows.length}</strong> 筆</div>
+              ${sqlResultRows.length === 0 ? '<p style="color:#64748b;font-size:14px;">查無符合條件的資料。</p>' : `
+                <table>
+                  <tr>
+                    ${sqlResultCols.map(col => `<th>${escapeHtml(col)}</th>`).join('')}
+                  </tr>
+                  ${sqlResultRows.map(row => `
+                    <tr>
+                      ${sqlResultCols.map(col => `<td>${escapeHtml(row[col] === null ? 'NULL' : row[col])}</td>`).join('')}
+                    </tr>
+                  `).join('')}
+                </table>
+              `}
+            </div>
+          ` : ''}
+        </div>
       `}
 
     ` : `
@@ -572,6 +626,10 @@ export default {
       const el = document.getElementById(id);
       if (el) el.type = el.type === 'password' ? 'text' : 'password';
     }
+   function setSql(q) {
+      const box = document.getElementById('sql_query_box');
+      if (box) box.value = q;
+    } 
   </script>
 </body>
 </html>`;
